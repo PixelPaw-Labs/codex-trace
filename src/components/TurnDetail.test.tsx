@@ -43,6 +43,7 @@ function makeTurn(overrides: Partial<CodexTurn> = {}): CodexTurn {
     trace_id: null,
     forked_from_thread_id: null,
     compaction_meta: null,
+    client_turn_id: null,
     ...overrides,
   };
 }

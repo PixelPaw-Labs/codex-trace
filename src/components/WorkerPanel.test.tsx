@@ -76,6 +76,7 @@ function makeSession(toolCalls: CodexToolCall[]): CodexSession {
         trace_id: null,
         forked_from_thread_id: null,
         compaction_meta: null,
+        client_turn_id: null,
       },
     ],
     is_ongoing: false,

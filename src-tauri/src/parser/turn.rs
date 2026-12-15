@@ -230,6 +230,11 @@ pub struct CodexTurn {
     /// Empty for turns with no task mentions and for pre-v0.150.0 sessions.
     #[serde(default)]
     pub task_mentions: Vec<TaskMentionRef>,
+    /// Codex v0.176.0 (PR #65807): opaque ID supplied by the caller when starting this turn,
+    /// carried on `TurnStartedEvent`. Null when the caller supplied none and for pre-v0.176.0
+    /// sessions.
+    #[serde(default)]
+    pub client_turn_id: Option<String>,
 }
 
 impl CodexTurn {
@@ -265,6 +270,7 @@ impl CodexTurn {
             voice_events: Vec::new(),
             warnings: Vec::new(),
             task_mentions: Vec::new(),
+            client_turn_id: None,
         }
     }
 }
@@ -452,6 +458,13 @@ fn handle_event_msg(
             // Codex v0.135.0 (PR #24160): forked_from_thread_id for session-tree reconstruction.
             turn.forked_from_thread_id = payload
                 .get("forked_from_thread_id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string());
+            // Codex v0.176.0 (PR #65807): caller-supplied client_turn_id, carried unchanged
+            // through completion/abort events for the same turn.
+            turn.client_turn_id = payload
+                .get("client_turn_id")
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.is_empty())
                 .map(|s| s.to_string());
@@ -6119,5 +6132,86 @@ mod tests {
         assert_eq!(turns[0].status, TurnStatus::Complete);
         assert_eq!(turns[0].user_message.as_deref(), Some("Hello"));
         assert_eq!(turns[0].final_answer.as_deref(), Some("Hi there."));
+    }
+
+    // Issue #438: Codex v0.175.0-v0.177.0 turn-metadata compat audit.
+    //
+    // Five upstream PRs land across this run of releases:
+    //   - #65420 (v0.175.0, "Preserve accepted assistant output metadata in rollout traces")
+    //     touches only `codex-rs/rollout-trace`, an internal reduced-trace bundle
+    //     (`manifest.json`/`state.json`) used by Codex's own capture/replay tooling. It is a
+    //     different artifact from the `SessionMeta`/`EventMsg`/`ResponseItem` rollout JSONL
+    //     this parser reads, and codex-trace never opens a rollout-trace bundle.
+    //   - #66236 (v0.176.0, "Expose caller-supplied turn IDs in app-server notifications and
+    //     history") and #66420 (v0.176.0, "Expose saved turn metadata in the app server") add
+    //     `clientTurnId` and `thread/turns/list`+`thread/metadata/list` to the app-server v2
+    //     JSON-RPC protocol only. codex-trace has no app-server client and never calls these
+    //     endpoints; nothing here is persisted into the rollout JSONL.
+    //   - #66597 (v0.177.0, "Include steering inputs and attachments in turn metadata") extends
+    //     the same app-server `thread/turns/list` metadata with steering/attachment records,
+    //     computed on demand from `turn_metadata_extractors`. Same reasoning: not reachable from
+    //     a file-based rollout JSONL reader.
+    //
+    // Only #65807 (v0.176.0, "Preserve client turn IDs in lifecycle events and history") touches
+    // the rollout JSONL: it adds an optional `client_turn_id` to `TurnStartedEvent`,
+    // `TurnCompleteEvent`, and `TurnAbortedEvent`, i.e. the `task_started`/`task_complete`/
+    // `turn_aborted` event_msg payloads this parser already reads. `RawEntry` parses payloads as
+    // loosely-typed `serde_json::Value` with no strict-field rejection, so the additive field
+    // was already tolerated; these tests lock in that it is also captured for display.
+
+    #[test]
+    fn v0176_client_turn_id_in_task_started_is_captured() {
+        let entries = entries(&[
+            r#"{"timestamp":"2026-12-10T10:00:00Z","type":"session_meta","payload":{"id":"v0176-client-turn-id","timestamp":"2026-12-10T10:00:00Z","cli_version":"0.176.0"}}"#,
+            r#"{"timestamp":"2026-12-10T10:00:01Z","type":"event_msg","payload":{"type":"task_started","turn_id":"turn-1","client_turn_id":"caller-supplied-id-abc"}}"#,
+            r#"{"timestamp":"2026-12-10T10:00:02Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-1","client_turn_id":"caller-supplied-id-abc","completed_at":1765361402.0}}"#,
+        ]);
+
+        let turns = build_turns(&entries);
+
+        assert_eq!(turns.len(), 1);
+        assert_eq!(
+            turns[0].client_turn_id.as_deref(),
+            Some("caller-supplied-id-abc")
+        );
+    }
+
+    #[test]
+    fn v0176_absent_client_turn_id_is_none_for_older_sessions() {
+        let entries = entries(&[
+            r#"{"timestamp":"2026-12-05T10:00:00Z","type":"session_meta","payload":{"id":"pre-v0176","timestamp":"2026-12-05T10:00:00Z","cli_version":"0.175.0"}}"#,
+            r#"{"timestamp":"2026-12-05T10:00:01Z","type":"event_msg","payload":{"type":"task_started","turn_id":"turn-1"}}"#,
+            r#"{"timestamp":"2026-12-05T10:00:02Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-1","completed_at":1764932402.0}}"#,
+        ]);
+
+        let turns = build_turns(&entries);
+
+        assert_eq!(turns.len(), 1);
+        assert!(
+            turns[0].client_turn_id.is_none(),
+            "pre-v0.176.0 sessions must have no client_turn_id"
+        );
+    }
+
+    #[test]
+    fn v0177_steering_and_attachment_app_server_fields_do_not_affect_session_parsing() {
+        // #66597 only adds fields to the app-server v2 `thread/turns/list` metadata response;
+        // it writes nothing new into the rollout JSONL. A v0.177.0 session still parses using
+        // exactly the same event_msg/response_item shapes as earlier versions.
+        let entries = entries(&[
+            r#"{"timestamp":"2026-12-11T10:00:00Z","type":"session_meta","payload":{"id":"v0177-steering","timestamp":"2026-12-11T10:00:00Z","cli_version":"0.177.0"}}"#,
+            r#"{"timestamp":"2026-12-11T10:00:01Z","type":"event_msg","payload":{"type":"task_started","turn_id":"turn-1","client_turn_id":"steer-turn-1"}}"#,
+            r#"{"timestamp":"2026-12-11T10:00:02Z","type":"event_msg","payload":{"type":"user_message","message":"Hello"}}"#,
+            r#"{"timestamp":"2026-12-11T10:00:03Z","type":"event_msg","payload":{"type":"agent_message","message":"Hi there.","phase":"final_answer"}}"#,
+            r#"{"timestamp":"2026-12-11T10:00:04Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-1","client_turn_id":"steer-turn-1","completed_at":1765441444.0}}"#,
+        ]);
+
+        let turns = build_turns(&entries);
+
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].status, TurnStatus::Complete);
+        assert_eq!(turns[0].user_message.as_deref(), Some("Hello"));
+        assert_eq!(turns[0].final_answer.as_deref(), Some("Hi there."));
+        assert_eq!(turns[0].client_turn_id.as_deref(), Some("steer-turn-1"));
     }
 }

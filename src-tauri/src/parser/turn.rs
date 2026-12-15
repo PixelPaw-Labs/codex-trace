@@ -6120,4 +6120,84 @@ mod tests {
         assert_eq!(turns[0].user_message.as_deref(), Some("Hello"));
         assert_eq!(turns[0].final_answer.as_deref(), Some("Hi there."));
     }
+
+    // Issue #439: Codex v0.176.0 (PRs #66134, #65829) moved `request_permissions` into a new
+    // `permissions` tool namespace and `create_goal`/`get_goal`/`update_goal` into a new `goals`
+    // namespace — each now carries `"namespace":"permissions"` / `"namespace":"goals"` on its
+    // `function_call` response item instead of arriving unnamespaced. Closed issue #291 showed
+    // this namespace-sensitive parsing logic can silently mislabel tool calls when a namespace
+    // value doesn't fit the parser's assumptions.
+    //
+    // These two new namespace values are bare strings with no `mcp__` prefix and no `:`
+    // separator, so `parse_mcp_namespace` (only triggered for `mcp__`-prefixed namespaces) and
+    // `parse_namespaced_tool_name` (only triggered for colon-qualified names) both correctly
+    // leave them alone; the calls fall through to the same generic handling these tools already
+    // received pre-v0.176.0 when they were unnamespaced. The test below locks in that both tool
+    // calls still parse with their name/arguments/output intact and are not misclassified as
+    // `McpTool` (which would wrongly attribute them to an MCP server named "permissions"/"goals"),
+    // alongside the pre-existing `goal_created`/`goal_updated`/`goal_completed` event_msg
+    // lifecycle events (unrelated to these tool calls) continuing to be skipped.
+    #[test]
+    fn v0176_permission_request_and_goal_tool_calls_use_new_namespaces() {
+        let entries = entries(&[
+            r#"{"timestamp":"2026-12-10T10:00:00Z","type":"session_meta","payload":{"id":"v0176-namespaces","timestamp":"2026-12-10T10:00:00Z","cli_version":"0.176.0"}}"#,
+            r#"{"timestamp":"2026-12-10T10:00:01Z","type":"event_msg","payload":{"type":"task_started","turn_id":"turn-1"}}"#,
+            r#"{"timestamp":"2026-12-10T10:00:02Z","type":"response_item","payload":{"type":"function_call","call_id":"call_perm","name":"request_permissions","namespace":"permissions","arguments":"{\"permissions\":{\"file_system\":{\"write\":[\".\"]}}}"}}"#,
+            r#"{"timestamp":"2026-12-10T10:00:03Z","type":"response_item","payload":{"type":"function_call_output","call_id":"call_perm","output":"{\"granted\":{\"file_system\":{\"write\":[\".\"]}}}"}}"#,
+            r#"{"timestamp":"2026-12-10T10:00:04Z","type":"response_item","payload":{"type":"function_call","call_id":"call_goal_create","name":"create_goal","namespace":"goals","arguments":"{\"objective\":\"Ship the fix\"}"}}"#,
+            r#"{"timestamp":"2026-12-10T10:00:05Z","type":"response_item","payload":{"type":"function_call_output","call_id":"call_goal_create","output":"{\"goal_id\":\"goal-abc\"}"}}"#,
+            r#"{"timestamp":"2026-12-10T10:00:06Z","type":"event_msg","payload":{"type":"goal_created","goal_id":"goal-abc","title":"Ship the fix"}}"#,
+            r#"{"timestamp":"2026-12-10T10:00:07Z","type":"response_item","payload":{"type":"function_call","call_id":"call_goal_update","name":"update_goal","namespace":"goals","arguments":"{\"goal_id\":\"goal-abc\",\"status\":\"complete\"}"}}"#,
+            r#"{"timestamp":"2026-12-10T10:00:08Z","type":"response_item","payload":{"type":"function_call_output","call_id":"call_goal_update","output":"{\"status\":\"complete\"}"}}"#,
+            r#"{"timestamp":"2026-12-10T10:00:09Z","type":"event_msg","payload":{"type":"goal_completed","goal_id":"goal-abc","outcome":"success"}}"#,
+            r#"{"timestamp":"2026-12-10T10:00:10Z","type":"event_msg","payload":{"type":"agent_message","message":"Done.","phase":"final_answer"}}"#,
+            r#"{"timestamp":"2026-12-10T10:00:11Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-1","completed_at":1797242411.0}}"#,
+        ]);
+
+        let turns = build_turns(&entries);
+
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].status, TurnStatus::Complete);
+        assert_eq!(turns[0].final_answer.as_deref(), Some("Done."));
+
+        let by_id = |id: &str| {
+            turns[0]
+                .tool_calls
+                .iter()
+                .find(|tc| tc.call_id == id)
+                .unwrap_or_else(|| panic!("missing tool call {id}"))
+        };
+
+        let perm = by_id("call_perm");
+        assert_eq!(perm.name, "request_permissions");
+        assert_ne!(
+            perm.kind,
+            ToolKind::McpTool,
+            "not misattributed to an MCP server"
+        );
+        assert_eq!(perm.mcp_server, None);
+        assert_eq!(
+            perm.output.as_deref(),
+            Some("{\"granted\":{\"file_system\":{\"write\":[\".\"]}}}")
+        );
+
+        let create_goal = by_id("call_goal_create");
+        assert_eq!(create_goal.name, "create_goal");
+        assert_ne!(create_goal.kind, ToolKind::McpTool);
+        assert_eq!(create_goal.mcp_server, None);
+        assert_eq!(
+            create_goal.output.as_deref(),
+            Some("{\"goal_id\":\"goal-abc\"}")
+        );
+
+        let update_goal = by_id("call_goal_update");
+        assert_eq!(update_goal.name, "update_goal");
+        assert_ne!(update_goal.kind, ToolKind::McpTool);
+        assert_eq!(update_goal.mcp_server, None);
+
+        // The interleaved goal_created/goal_completed event_msg lifecycle events are a
+        // separate, pre-existing mechanism and must still be skipped rather than surfacing
+        // as spurious tool calls or messages.
+        assert_eq!(turns[0].tool_calls.len(), 3);
+    }
 }

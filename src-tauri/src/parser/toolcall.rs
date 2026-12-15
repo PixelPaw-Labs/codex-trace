@@ -1869,6 +1869,24 @@ mod tests {
         assert_eq!(tool, None);
     }
 
+    // Issue #439: Codex v0.176.0 (PRs #66134, #65829) moved `request_permissions` into a
+    // `permissions` tool namespace and the `create_goal`/`get_goal`/`update_goal` tools into a
+    // `goals` namespace. Both arrive on the wire as a bare `namespace` field value ("permissions",
+    // "goals") with no `mcp__` prefix — unlike the `#291` package-style server-name collision,
+    // these aren't MCP namespaces at all, so `parse_mcp_namespace` must keep treating them like
+    // any other non-MCP namespace (returning `None`) rather than misparsing "permissions"/"goals"
+    // as an MCP server name.
+    #[test]
+    fn permissions_and_goals_namespaces_are_not_mcp_namespaces() {
+        let (server, tool) = parse_mcp_namespace("permissions", "request_permissions");
+        assert_eq!(server, None);
+        assert_eq!(tool, None);
+
+        let (server, tool) = parse_mcp_namespace("goals", "create_goal");
+        assert_eq!(server, None);
+        assert_eq!(tool, None);
+    }
+
     // Codex v0.132.0 (PR #22706): the legacy shell output formatting paths were removed.
     // exec_command_end events no longer carry a `formatted_output` field; the output is
     // exclusively in `aggregated_output`. The parser must read `aggregated_output` and

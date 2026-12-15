@@ -1891,4 +1891,48 @@ mod tests {
         assert_eq!(meta.payload["cli_version"], "0.147.0");
         assert_eq!(meta.payload["permission_profile"], "full-auto");
     }
+
+    // Codex v0.175.0 (PR #65357, issue #434): `-c`/`--config` are deprecated and now
+    // reject any key outside a frozen legacy list (checked in `codex-rs/utils/cli`
+    // before dedicated flags are expanded), to steer users toward dedicated flags or
+    // `config.toml`. codex-trace never invokes the Codex CLI and never passes `-c`/
+    // `--config` to any process (confirmed: no script, fixture, or doc in this repo
+    // shells out to `codex` with those flags), so the restriction itself can't affect
+    // it. PR #65357's diff touches only `codex-rs/cli`, `codex-rs/exec`,
+    // `codex-rs/exec-server-cli`, `codex-rs/tui`, and `codex-rs/utils/cli` — argument
+    // parsing and validation — and never `codex-rs/rollout` or `codex-rs/protocol`, so
+    // the rollout file's `session_meta`/`turn_context` schema codex-trace reads is
+    // unchanged. Whatever a setting's value ends up being, codex-trace reads it as
+    // data from the recorded output, the same way whether it was set via a dedicated
+    // flag, a still-legal legacy `-c` key (e.g. `model`, `model_reasoning_effort`,
+    // `approval_policy`, `sandbox_mode` all remain legacy-allowed), or `config.toml`.
+    // Verify a session carrying fields sourced from config overrides (`model`,
+    // `reasoning_effort`, `permission_profile`) still parses identically.
+    #[test]
+    fn v0175_config_flag_restriction_does_not_affect_session_meta_parsing() {
+        let lines = [
+            r#"{"timestamp":"2026-12-01T10:00:00Z","type":"session_meta","payload":{"id":"v0175-session","timestamp":"2026-12-01T10:00:00Z","cwd":"/project","cli_version":"0.175.0","model_provider":"openai","permission_profile":"full-auto"}}"#,
+            r#"{"timestamp":"2026-12-01T10:00:01Z","type":"event_msg","payload":{"type":"task_started","turn_id":"turn-1"}}"#,
+            r#"{"timestamp":"2026-12-01T10:00:02Z","type":"turn_context","payload":{"model":"gpt-5","cwd":"/project","reasoning_effort":"high"}}"#,
+            r#"{"timestamp":"2026-12-01T10:00:03Z","type":"response_item","payload":{"type":"message","role":"assistant","content":"Hello"}}"#,
+            r#"{"timestamp":"2026-12-01T10:00:04Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-1","completed_at":1796198404.0}}"#,
+        ];
+        let expected_types = [
+            "session_meta",
+            "event_msg",
+            "turn_context",
+            "response_item",
+            "event_msg",
+        ];
+        for (line, expected) in lines.iter().zip(expected_types.iter()) {
+            let entry = RawEntry::parse(line).expect("parse failed");
+            assert_eq!(entry.entry_type, *expected, "wrong type for: {line}");
+        }
+        let meta = RawEntry::parse(lines[0]).unwrap();
+        assert_eq!(meta.payload["cli_version"], "0.175.0");
+        assert_eq!(meta.payload["permission_profile"], "full-auto");
+        let turn_context = RawEntry::parse(lines[2]).unwrap();
+        assert_eq!(turn_context.payload["model"], "gpt-5");
+        assert_eq!(turn_context.payload["reasoning_effort"], "high");
+    }
 }

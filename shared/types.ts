@@ -278,6 +278,9 @@ export interface CodexTurn {
    * Empty for turns with no task mentions and for pre-v0.150.0 sessions.
    * Absent for cached data serialized before this field was added. */
   task_mentions?: TaskMentionRef[];
+  /** Codex v0.176.0 (PR #65807): opaque ID supplied by the caller when starting this turn.
+   * Null when the caller supplied none and for pre-v0.176.0 sessions. */
+  client_turn_id: string | null;
 }
 
 /**

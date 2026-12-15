@@ -785,6 +785,36 @@ fn handle_event_msg(
         // `features.multi_agent` or `agents.enabled` — it only reads the rollout JSONL,
         // never `config.toml` — so the warning lands here like any other and needs no
         // parser change.
+        //
+        // Codex v0.174.0 (issue #437) cites PR openai/codex#63515 — "`codex exec` honors
+        // configured approvals for new chats and inherits the saved policy and reviewer
+        // when resuming or forking. It warns when a human reviewer is required and
+        // declines requests that need interactive approval." Confirmed against the
+        // upstream PR's changed-file list (`codex-rs/cli/tests/queue.rs`,
+        // `codex-rs/exec/src/{approval_warning.rs (new), lib.rs, remote.rs,
+        // event_processor_with_human_output.rs}`, `codex-rs/exec/tests/suite/*`): every
+        // changed file is confined to the `exec`/`cli` crates. No file under
+        // `codex-rs/rollout` or `codex-rs/protocol` changed, so this rollout parser's
+        // `session_meta`/`event_msg`/`response_item` shapes are untouched.
+        //
+        // The new "human reviewer required" warning is an `eprintln!` in
+        // `approval_warning::warn_if_human_approval`, written straight to the exec
+        // process's stderr — never an `EventMsg` and never persisted to the rollout
+        // JSONL. The decline itself reuses the pre-existing `reject_server_request` path
+        // (a `-32000` JSON-RPC error returned over the exec↔app-server wire, not a new
+        // rollout event) that already rejects every approval-style `ServerRequest` in
+        // exec mode; v0.174.0 only makes that path reachable more often because the
+        // approval policy is no longer force-set to `Never`. The exit code for a
+        // declined run is the same generic `std::process::exit(1)` exec already uses for
+        // every other `error_seen` condition — not a new or distinguishable code — and
+        // in any case codex-trace never observes a live `codex exec` process's exit
+        // code at all, since it only reads already-written rollout files from disk after
+        // the fact.
+        //
+        // A turn whose command was auto-declined this way still reaches the rollout as
+        // an ordinary failed tool call (non-zero `exit_code` on `exec_command_end`),
+        // which this parser already classifies as a normal `ExecCommand` failure rather
+        // than misreading it as an unrelated turn-level error — see the test below.
         "warning" => {
             if let Some(ref tid) = current_turn_id {
                 if let Some(turn) = turns.get_mut(tid) {
@@ -6119,5 +6149,50 @@ mod tests {
         assert_eq!(turns[0].status, TurnStatus::Complete);
         assert_eq!(turns[0].user_message.as_deref(), Some("Hello"));
         assert_eq!(turns[0].final_answer.as_deref(), Some("Hi there."));
+    }
+
+    // Codex v0.174.0 (issue #437, PR openai/codex#63515): `codex exec` now honors the
+    // configured/saved approval policy and reviewer instead of always forcing `Never`,
+    // warns on stderr when a human reviewer is required, and declines approval requests
+    // it cannot service non-interactively. See the `"warning"` match arm above for the
+    // full compat analysis: the warning is stderr-only, the decline is a pre-existing
+    // JSON-RPC rejection on the exec↔app-server wire, and the exit code is the same
+    // generic `exit(1)` exec already uses elsewhere — none of it is written to the
+    // rollout JSONL or introduces a new event shape. A command auto-declined this way
+    // still lands in the rollout as an ordinary failed `exec_command_end` (non-zero
+    // `exit_code`), which must still classify as a normal tool-call failure, not a
+    // turn-level error.
+    #[test]
+    fn v0174_declined_exec_approval_is_an_ordinary_failed_tool_call_not_a_turn_error() {
+        let entries = entries(&[
+            r#"{"timestamp":"2026-12-10T10:00:00Z","type":"session_meta","payload":{"id":"v0174-declined-approval","timestamp":"2026-12-10T10:00:00Z","cli_version":"0.174.0","originator":"codex_exec"}}"#,
+            r#"{"timestamp":"2026-12-10T10:00:01Z","type":"event_msg","payload":{"type":"task_started","turn_id":"turn-1"}}"#,
+            r#"{"timestamp":"2026-12-10T10:00:02Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","arguments":"{\"cmd\":\"rm -rf build\",\"workdir\":\"/tmp\"}","call_id":"call_denied"}}"#,
+            // The approval request behind this call was auto-declined by exec (stderr
+            // warning + JSON-RPC reject, neither persisted here); the command never ran,
+            // so it reaches the rollout as an ordinary non-zero-exit exec_command_end.
+            r#"{"timestamp":"2026-12-10T10:00:03Z","type":"event_msg","payload":{"type":"exec_command_end","call_id":"call_denied","aggregated_output":"","exit_code":1,"status":"completed"}}"#,
+            r#"{"timestamp":"2026-12-10T10:00:04Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"That command needs approval I can't grant non-interactively."}],"phase":"final_answer"}}"#,
+            r#"{"timestamp":"2026-12-10T10:00:05Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-1","completed_at":1796730005.0}}"#,
+        ]);
+
+        let turns = build_turns(&entries);
+
+        assert_eq!(turns.len(), 1);
+        // The turn itself completed normally — the decline is a tool-call-level
+        // failure, not a turn-level error.
+        assert_eq!(turns[0].status, TurnStatus::Complete);
+        assert!(turns[0].error.is_none());
+        assert!(turns[0].warnings.is_empty());
+
+        assert_eq!(turns[0].tool_calls.len(), 1);
+        let tc = &turns[0].tool_calls[0];
+        assert_eq!(tc.kind, ToolKind::ExecCommand);
+        assert_eq!(tc.exit_code, Some(1));
+
+        assert_eq!(
+            turns[0].final_answer.as_deref(),
+            Some("That command needs approval I can't grant non-interactively.")
+        );
     }
 }

@@ -3167,6 +3167,46 @@ mod tests {
         assert!(!session.is_ongoing);
     }
 
+    // Codex v0.175.0 (PRs #65173, #65586, issue #433): removed the legacy `codex cloud`
+    // and `codex apply` commands, pointing users at `codex exec --cloud` for
+    // non-interactive Cloud runs instead. codex-trace never invokes `codex`, `codex cloud`,
+    // or `codex apply` itself (no script, fixture, or doc in this repo shells out to any of
+    // them), so there is no special-case handling keyed to their removed output to retire.
+    // `codex exec --cloud` is a new flag on the already-supported `codex exec` subcommand,
+    // not a new rollout shape: it still writes `session_meta.source: "exec"`, already
+    // covered by `discover_sessions_regular_session_is_not_headless`. Verify that still
+    // holds for a `--cloud` run.
+    #[test]
+    fn v0175_exec_cloud_run_is_a_regular_exec_session() {
+        let tmp = tempdir().unwrap();
+        let day_dir = tmp.path().join("2026/12/09");
+        std::fs::create_dir_all(&day_dir).unwrap();
+
+        let path = day_dir.join("rollout-2026-12-09T10-00-00-v0175-cloud.jsonl");
+        std::fs::write(
+            &path,
+            [
+                r#"{"timestamp":"2026-12-09T10:00:00Z","type":"session_meta","payload":{"id":"v0175-cloud","timestamp":"2026-12-09T10:00:00Z","cwd":"/project","source":"exec","cli_version":"0.175.0"}}"#,
+                r#"{"timestamp":"2026-12-09T10:00:01Z","type":"event_msg","payload":{"type":"task_started","turn_id":"turn-1"}}"#,
+                r#"{"timestamp":"2026-12-09T10:00:02Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-1","completed_at":1796810402.0}}"#,
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+
+        let sessions = discover_sessions(tmp.path()).unwrap();
+        let session = sessions
+            .iter()
+            .find(|s| s.id == "v0175-cloud")
+            .expect("codex exec --cloud session must still be discovered by its own id");
+        assert!(
+            !session.is_headless,
+            "codex exec --cloud is still source:\"exec\", not remote-control"
+        );
+        assert_eq!(session.turn_count, 1);
+        assert!(!session.is_ongoing);
+    }
+
     /// Write a one-turn session and return its path.
     fn write_one_turn_session(dir: &Path, id: &str) -> PathBuf {
         let day_dir = dir.join("2026/09/16");

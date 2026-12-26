@@ -6120,4 +6120,61 @@ mod tests {
         assert_eq!(turns[0].user_message.as_deref(), Some("Hello"));
         assert_eq!(turns[0].final_answer.as_deref(), Some("Hi there."));
     }
+
+    // Codex v0.176.0 (issue #435) cites two upstream PRs — #65606 ("Preserve agent message
+    // phases in `codex exec --json`") and #66223 ("Emit subagent spawn events in `codex exec
+    // --json`") — as adding new message-phase and subagent-spawn event kinds to the
+    // structured JSON stream that the `codex exec --json` CLI flag prints to stdout.
+    //
+    // Both PRs touch only `codex-rs/exec/src/event_processor_with_jsonl_output.rs` (plus its
+    // tests and, for #65606, the TypeScript SDK) — the `codex-rs/exec` crate's stdout event
+    // formatter for that CLI flag. Neither PR touches `codex-rs/core/src/rollout.rs`, the
+    // module that writes the `~/.codex/sessions/*.jsonl` rollout files codex-trace actually
+    // reads. codex-trace never invokes `codex exec --json` and never parses its stdout
+    // stream, so the new `AgentMessageItem.phase` field and the new `item.started`/
+    // `item.completed` pair for a `spawn_agent` tool call are both invisible to it.
+    //
+    // The rollout JSONL format already carries equivalent information through its own,
+    // pre-existing event kinds: an `agent_message` event_msg has carried an optional `phase`
+    // string since this parser's initial implementation (see the `"agent_message"` arm
+    // above, and `v0171_send_message_v2_and_bio_policy_changes_do_not_affect_session_parsing`
+    // for a `final_answer` case), and subagent creation already arrives as a
+    // `collab_agent_spawn_end` event_msg paired with a `spawn_agent` function_call (see
+    // `links_spawn_agent_from_collab_spawn_end_event` above). Both are unrelated to the new
+    // exec-crate stdout event kinds. This test locks in that a v0.176.0 rollout session using
+    // these existing kinds continues to parse exactly as before.
+    #[test]
+    fn v0176_exec_json_message_phase_and_subagent_spawn_events_do_not_affect_rollout_parsing() {
+        let entries = entries(&[
+            r#"{"timestamp":"2026-12-10T10:00:00Z","type":"session_meta","payload":{"id":"v0176-session","timestamp":"2026-12-10T10:00:00Z","cli_version":"0.176.0"}}"#,
+            r#"{"timestamp":"2026-12-10T10:00:01Z","type":"event_msg","payload":{"type":"task_started","turn_id":"turn-1"}}"#,
+            r#"{"timestamp":"2026-12-10T10:00:02Z","type":"event_msg","payload":{"type":"user_message","message":"Spin up a worker and summarize"}}"#,
+            r#"{"timestamp":"2026-12-10T10:00:03Z","type":"event_msg","payload":{"type":"agent_message","message":"Working on it.","phase":"commentary"}}"#,
+            r#"{"timestamp":"2026-12-10T10:00:04Z","type":"response_item","payload":{"type":"function_call","name":"spawn_agent","arguments":"{\"agent_type\":\"worker\",\"message\":\"Collect data\"}","call_id":"call_spawn_v176"}}"#,
+            r#"{"timestamp":"2026-12-10T10:00:05Z","type":"event_msg","payload":{"type":"collab_agent_spawn_end","call_id":"call_spawn_v176","sender_thread_id":"v0176-session","new_thread_id":"worker-v176","new_agent_nickname":"Curie","new_agent_role":"worker","prompt":"Collect data","model":"gpt-5.4-mini","reasoning_effort":"medium","status":"pending_init"}}"#,
+            r#"{"timestamp":"2026-12-10T10:00:06Z","type":"response_item","payload":{"type":"function_call_output","call_id":"call_spawn_v176","output":"{\"agent_id\":\"worker-v176\",\"nickname\":\"Curie\"}"}}"#,
+            r#"{"timestamp":"2026-12-10T10:00:07Z","type":"event_msg","payload":{"type":"agent_message","message":"Done.","phase":"final_answer"}}"#,
+            r#"{"timestamp":"2026-12-10T10:00:08Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-1","completed_at":1796932808.0}}"#,
+        ]);
+
+        let turns = build_turns(&entries);
+
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].status, TurnStatus::Complete);
+        assert_eq!(turns[0].final_answer.as_deref(), Some("Done."));
+        assert_eq!(turns[0].agent_messages.len(), 2);
+        assert_eq!(
+            turns[0].agent_messages[0].phase.as_deref(),
+            Some("commentary")
+        );
+        assert_eq!(
+            turns[0].agent_messages[1].phase.as_deref(),
+            Some("final_answer")
+        );
+        assert_eq!(turns[0].collab_spawns.len(), 1);
+        assert_eq!(turns[0].collab_spawns[0].new_session_id, "worker-v176");
+        assert_eq!(turns[0].collab_spawns[0].agent_nickname, "Curie");
+        assert_eq!(turns[0].tool_calls.len(), 1);
+        assert_eq!(turns[0].tool_calls[0].kind, ToolKind::SpawnAgent);
+    }
 }
